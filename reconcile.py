@@ -1,5 +1,8 @@
 import argparse
 import pathlib
+import re
+import sys
+from datetime import datetime
 import pandas as pd
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -9,18 +12,56 @@ NAVY, SLATE = "1B365D", "2C5282"
 THIN = Side(style="thin", color="CBD5E0")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 HKD_FMT = '"HK$"#,##0.00'
+INT_FMT = "#,##0"
 
-KEY_HINTS = ("id", "inv", "ref", "doc", "record", "number", "no")
-KEY_EXCLUDE = ("date", "amount", "total", "hkd", "net", "price", "status", "state")
-AMOUNT_HINTS = ("amount", "total", "hkd", "net", "price", "value", "cost")
-STATUS_HINTS = ("status", "state", "approval", "settlement")
+KEY_HINTS = (
+    "transaction_no", "transaction_id", "txn_id", "ref_id",
+    "invoice_no", "invoice_id", "record_id", "order_id",
+    "id", "inv", "ref", "doc", "record", "number", "no"
+)
+KEY_EXCLUDE = (
+    "date", "amount", "total", "hkd", "usd", "net", "price",
+    "status", "state", "note", "notes", "remark", "remarks",
+    "desc", "description", "name", "vendor", "counterparty"
+)
+AMOUNT_HINTS = ("net_amount_hkd", "amount_paid", "amount", "total", "hkd", "usd", "net", "price", "value", "cost")
+STATUS_HINTS = ("payment_status", "status", "state", "approval", "settlement")
+
+
+def parse_sheet_arg(val):
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    return int(s) if s.isdigit() else s
+
+
+def auto_pick_files(folder: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    if not folder.exists():
+        raise FileNotFoundError(f"Folder not found: {folder}")
+
+    valid_exts = {".xlsx", ".xls", ".csv"}
+    files = [
+        f for f in folder.iterdir()
+        if f.is_file() and f.suffix.lower() in valid_exts and not f.name.startswith("~$")
+    ]
+
+    if len(files) < 2:
+        raise FileNotFoundError(
+            f"Need at least 2 Excel/CSV files in '{folder}', found {len(files)}."
+        )
+
+    # Sort by modification time (newest first) so newly dropped files get picked automatically
+    files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    if len(files) > 2:
+        print(f"[Notice] Found {len(files)} files in '{folder.name}'. Using the 2 most recently modified:")
+    return files[1], files[0]
 
 
 def load_table(path: pathlib.Path, sheet=0) -> pd.DataFrame:
     if path.suffix.lower() == ".csv":
         df = pd.read_csv(path)
     elif path.suffix.lower() in (".xlsx", ".xls"):
-        df = pd.read_excel(path, sheet_name=sheet)
+        df = pd.read_excel(path, sheet_name=parse_sheet_arg(sheet))
     else:
         raise ValueError(f"Unsupported file type: {path.suffix}. Use .csv or .xlsx.")
 
@@ -45,10 +86,26 @@ def resolve_column(
             f"Column '{explicit}' not found in {label}. Available columns: {list(df.columns)}"
         )
 
+    col_meta = []
     for col in df.columns:
         low = col.lower()
-        if any(h in low for h in hints) and not any(ex in low for ex in exclude):
-            return col
+        norm = re.sub(r"[^a-z0-9]+", "_", low).strip("_")
+        tokens = set(norm.split("_"))
+        if any(ex in tokens or ex in low for ex in exclude):
+            continue
+        col_meta.append((col, low, norm, tokens))
+
+    # Pass 1: Exact normalized name or exact token match (ordered by hint priority)
+    for h in hints:
+        for col, low, norm, tokens in col_meta:
+            if norm == h or h in tokens:
+                return col
+
+    # Pass 2: Substring fallback
+    for h in hints:
+        for col, low, norm, tokens in col_meta:
+            if h in low:
+                return col
 
     if required:
         raise KeyError(
@@ -58,14 +115,22 @@ def resolve_column(
 
 
 def clean_amount(series: pd.Series) -> pd.Series:
-    cleaned = (
-        series.astype(str)
-        .str.replace("HK$", "", regex=False)
-        .str.replace("$", "", regex=False)
-        .str.replace(",", "", regex=False)
-        .str.strip()
-    )
-    return pd.to_numeric(cleaned, errors="coerce").fillna(0.0)
+    def _parse(val):
+        if pd.isna(val):
+            return 0.0
+        if isinstance(val, (int, float)):
+            return float(val)
+        text = str(val).strip()
+        if not text:
+            return 0.0
+        is_neg = text.startswith("(") and text.endswith(")")
+        cleaned = re.sub(r"[^0-9.\-]", "", text)
+        if not cleaned or cleaned in ("-", "."):
+            return 0.0
+        num = float(cleaned)
+        return -abs(num) if is_neg else num
+
+    return series.apply(_parse)
 
 
 def reconcile(
@@ -124,7 +189,7 @@ def reconcile(
         s_val, t_val = float(r["Amount_HKD_Source"]), float(r["Amount_HKD_Target"])
         var = round(s_val - t_val, 2)
         amt_diff = abs(var) > tolerance
-        st_diff = check_status and (str(r["Status_Source"]) != str(r["Status_Target"]))
+        st_diff = check_status and (str(r["Status_Source"]).strip().lower() != str(r["Status_Target"]).strip().lower())
 
         if amt_diff or st_diff:
             reasons = [lbl for lbl, flag in [("Amount Mismatch", amt_diff), ("Status Mismatch", st_diff)] if flag]
@@ -155,14 +220,21 @@ def reconcile(
     }
 
 
-def write_sheet(ws, title: str, df: pd.DataFrame) -> None:
+def write_sheet(ws, title: str, df: pd.DataFrame, is_summary: bool = False) -> None:
     ws.views.sheetView[0].showGridLines = True
-    cols = max(len(df.columns), 1)
+    cols = max(len(df.columns), 2)
     ws.merge_cells(f"A1:{get_column_letter(cols)}1")
     ws["A1"] = title
     ws["A1"].font = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
     ws["A1"].fill = PatternFill("solid", start_color=NAVY, end_color=NAVY)
+    ws["A1"].alignment = Alignment(vertical="center")
     ws.row_dimensions[1].height = 26
+
+    if df.empty:
+        ws["A3"] = "No records found."
+        ws["A3"].font = Font(name="Calibri", size=11, italic=True, color="718096")
+        ws.column_dimensions["A"].width = 24
+        return
 
     for idx, col in enumerate(df.columns, 1):
         c = ws.cell(row=3, column=idx, value=col.replace("_", " "))
@@ -174,7 +246,11 @@ def write_sheet(ws, title: str, df: pd.DataFrame) -> None:
         for c_idx, col in enumerate(df.columns, 1):
             c = ws.cell(row=r_idx, column=c_idx, value=row[col])
             c.border = BORDER
-            if "HKD" in col:
+            if is_summary and col == "Value":
+                metric_name = str(row["Metric"])
+                c.number_format = HKD_FMT if "HKD" in metric_name else INT_FMT
+                c.alignment = Alignment(horizontal="right")
+            elif "HKD" in col:
                 c.number_format = HKD_FMT
                 c.alignment = Alignment(horizontal="right")
 
@@ -187,8 +263,8 @@ def write_sheet(ws, title: str, df: pd.DataFrame) -> None:
 def main() -> None:
     base = pathlib.Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description="Reconcile two Excel/CSV files with auto-detection or custom header mapping.")
-    p.add_argument("--source", type=pathlib.Path, default=base / "sample_data" / "company_invoice_log.csv")
-    p.add_argument("--target", type=pathlib.Path, default=base / "sample_data" / "vendor_statement.xlsx")
+    p.add_argument("--source", type=pathlib.Path, default=None)
+    p.add_argument("--target", type=pathlib.Path, default=None)
     p.add_argument("--source-sheet", default=0)
     p.add_argument("--target-sheet", default=0)
     p.add_argument("--key", default=None)
@@ -204,8 +280,19 @@ def main() -> None:
     p.add_argument("--output", type=pathlib.Path, default=base / "sample_output" / "reconciliation_report.xlsx")
     args = p.parse_args()
 
-    src_df = load_table(args.source, sheet=args.source_sheet)
-    tgt_df = load_table(args.target, sheet=args.target_sheet)
+    if not args.source or not args.target:
+        auto_src, auto_tgt = auto_pick_files(base / "sample_data")
+        src_path = args.source or auto_src
+        tgt_path = args.target or auto_tgt
+    else:
+        src_path = args.source
+        tgt_path = args.target
+
+    print(f"Source file: {src_path.name}")
+    print(f"Target file: {tgt_path.name}")
+
+    src_df = load_table(src_path, sheet=args.source_sheet)
+    tgt_df = load_table(tgt_path, sheet=args.target_sheet)
 
     src_key = resolve_column(src_df, args.source_key or args.key, KEY_HINTS, "Source", exclude=KEY_EXCLUDE)
     tgt_key = resolve_column(tgt_df, args.target_key or args.key, KEY_HINTS, "Target", exclude=KEY_EXCLUDE)
@@ -229,7 +316,7 @@ def main() -> None:
         ("Net Variance (HKD)", round(res["src_amt"] - res["tgt_amt"], 2)),
     ], columns=["Metric", "Value"])
 
-    write_sheet(wb.active, "Reconciliation Summary", summary_df)
+    write_sheet(wb.active, "Reconciliation Summary", summary_df, is_summary=True)
     wb.active.title = "Summary"
     write_sheet(wb.create_sheet("Discrepancies"), "Amount & Status Discrepancies", res["discrepancies"])
     write_sheet(wb.create_sheet("Missing_Records"), "Missing Records", res["missing"])
@@ -237,9 +324,21 @@ def main() -> None:
     write_sheet(wb.create_sheet("Matched_Records"), "Matched Records", res["matched"])
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(args.output)
-    print(f"Saved report to {args.output}")
+    out_path = args.output
+    try:
+        wb.save(out_path)
+    except PermissionError:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = out_path.with_name(f"{out_path.stem}_{ts}{out_path.suffix}")
+        wb.save(out_path)
+        print(f"[Notice] '{args.output.name}' is currently open in Excel, saved to '{out_path.name}' instead.")
+
+    print(f"\nSummary -> Matched: {len(res['matched'])} | Discrepancies: {len(res['discrepancies'])} | Missing: {len(res['missing'])} | Duplicates: {len(res['duplicates'])}")
+    print(f"Saved report to {out_path}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print
