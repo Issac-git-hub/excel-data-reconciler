@@ -1,4 +1,5 @@
 import argparse
+import csv
 import pathlib
 import re
 import sys
@@ -57,14 +58,108 @@ def auto_pick_files(folder: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     return files[1], files[0]
 
 
-def load_table(path: pathlib.Path, sheet=0) -> pd.DataFrame:
-    if path.suffix.lower() == ".csv":
-        df = pd.read_csv(path)
-    elif path.suffix.lower() in (".xlsx", ".xls"):
-        df = pd.read_excel(path, sheet_name=parse_sheet_arg(sheet))
+def _cell_matches_hints(text: str, hints: tuple[str, ...], exclude: tuple[str, ...] = ()) -> int:
+    low = text.lower()
+    norm = re.sub(r"[^a-z0-9]+", "_", low).strip("_")
+    if not norm:
+        return 0
+    tokens = set(norm.split("_"))
+    if any(ex in tokens or ex in low for ex in exclude):
+        return 0
+    for h in hints:
+        if norm == h or h in tokens:
+            return 2
+    for h in hints:
+        if len(h) >= 3 and h in low:
+            return 1
+    return 0
+
+
+def detect_header_row(
+    preview_rows: list[list],
+    explicit_cols: tuple[str, ...] = (),
+) -> int:
+    explicit_norm = {
+        str(c).strip().lower() for c in explicit_cols if c and str(c).strip()
+    }
+    best_idx = 0
+    best_score = -1
+
+    for idx, row in enumerate(preview_rows):
+        non_empty = [
+            v for v in row
+            if not pd.isna(v) and str(v).strip() != ""
+        ]
+        # A real table header row should have at least 2 non-empty cells
+        if len(non_empty) < 2:
+            continue
+
+        score = 0
+        key_hit = 0
+        amt_hit = 0
+        st_hit = 0
+        numeric_cells = 0
+
+        for val in non_empty:
+            if isinstance(val, (int, float)):
+                numeric_cells += 1
+                continue
+            text = str(val).strip()
+            if re.fullmatch(r"[\(\-\+\$€£¥HKDUSD\s]*[0-9,]+(?:\.[0-9]+)?[\)\s]*", text, re.IGNORECASE):
+                numeric_cells += 1
+                continue
+
+            if text.lower() in explicit_norm:
+                score += 10
+
+            key_hit = max(key_hit, _cell_matches_hints(text, KEY_HINTS, KEY_EXCLUDE))
+            amt_hit = max(amt_hit, _cell_matches_hints(text, AMOUNT_HINTS, ("date",)))
+            st_hit = max(st_hit, _cell_matches_hints(text, STATUS_HINTS, ("date",)))
+
+        # Headers are predominantly text, not numbers
+        if numeric_cells >= len(non_empty) / 2:
+            continue
+
+        score += key_hit * 3 + amt_hit * 3 + st_hit * 2
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return best_idx if best_score > 0 else 0
+
+
+def load_table(
+    path: pathlib.Path,
+    sheet=0,
+    max_scan_rows: int = 10,
+    explicit_cols: tuple[str, ...] = (),
+) -> pd.DataFrame:
+    ext = path.suffix.lower()
+    if ext == ".csv":
+        preview_rows = []
+        with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+            reader = csv.reader(f)
+            for _ in range(max_scan_rows):
+                try:
+                    preview_rows.append(next(reader))
+                except StopIteration:
+                    break
+        header_idx = detect_header_row(preview_rows, explicit_cols=explicit_cols)
+        df = pd.read_csv(path, skiprows=header_idx)
+    elif ext in (".xlsx", ".xls"):
+        parsed_sheet = parse_sheet_arg(sheet)
+        preview_df = pd.read_excel(path, sheet_name=parsed_sheet, header=None, nrows=max_scan_rows)
+        preview_rows = preview_df.values.tolist()
+        header_idx = detect_header_row(preview_rows, explicit_cols=explicit_cols)
+        df = pd.read_excel(path, sheet_name=parsed_sheet, header=header_idx)
     else:
         raise ValueError(f"Unsupported file type: {path.suffix}. Use .csv or .xlsx.")
 
+    if header_idx > 0:
+        print(f"[Notice] Skipped {header_idx} top banner/blank row(s) in '{path.name}' (header found at row {header_idx + 1}).")
+
+    # Drop completely empty rows/columns that often appear in formatted reports
+    df = df.dropna(how="all").dropna(axis=1, how="all")
     df.columns = [str(c).strip() for c in df.columns]
     for col in df.select_dtypes(include=["object"]).columns:
         df[col] = df[col].fillna("").astype(str).str.strip()
@@ -156,6 +251,10 @@ def reconcile(
         "Amount_HKD": clean_amount(tgt_df[tgt_amt]),
         "Status": tgt_df[tgt_status].astype(str).str.strip() if check_status else "",
     })
+
+    # Drop rows with empty Record_ID (e.g., trailing summary or blank lines)
+    s = s[s["Record_ID"] != ""]
+    t = t[t["Record_ID"] != ""]
 
     src_dups = s[s.duplicated(subset=["Record_ID"], keep=False)].assign(File_Origin="Source")
     tgt_dups = t[t.duplicated(subset=["Record_ID"], keep=False)].assign(File_Origin="Target")
@@ -291,8 +390,11 @@ def main() -> None:
     print(f"Source file: {src_path.name}")
     print(f"Target file: {tgt_path.name}")
 
-    src_df = load_table(src_path, sheet=args.source_sheet)
-    tgt_df = load_table(tgt_path, sheet=args.target_sheet)
+    src_explicit = (args.source_key or args.key, args.source_amount or args.amount_col, args.source_status or args.status_col)
+    tgt_explicit = (args.target_key or args.key, args.target_amount or args.amount_col, args.target_status or args.status_col)
+
+    src_df = load_table(src_path, sheet=args.source_sheet, explicit_cols=src_explicit)
+    tgt_df = load_table(tgt_path, sheet=args.target_sheet, explicit_cols=tgt_explicit)
 
     src_key = resolve_column(src_df, args.source_key or args.key, KEY_HINTS, "Source", exclude=KEY_EXCLUDE)
     tgt_key = resolve_column(tgt_df, args.target_key or args.key, KEY_HINTS, "Target", exclude=KEY_EXCLUDE)
@@ -341,4 +443,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print
+        print(f"\n[ERROR] {exc}")
+    finally:
+        if len(sys.argv) == 1:
+            input("\nPress Enter to close...")
