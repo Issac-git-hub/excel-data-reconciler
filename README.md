@@ -1,20 +1,30 @@
 # Excel & CSV Data Reconciliation Checker
 
-A lightweight Python automation tool that compares two Excel (`.xlsx`, `.xls`) or CSV (`.csv`) datasets (such as an internal invoice ledger vs. a bank or vendor statement) and generates a formatted, color-coded Excel audit report.
+A lightweight Python automation tool that compares two Excel (`.xlsx`) or CSV (`.csv`) datasets, such as an internal invoice ledger vs. a vendor statement, and generates a formatted, color-coded Excel exception report.
 
 ## Features
-- **Flexible Format Support**: Reconciles `.xlsx`, `.xls`, and `.csv` files interchangeably (including mixed formats such as CSV vs. Excel).
-- **Automatic Column Detection**: Automatically identifies Key/ID, Amount, and Status columns even when both files use completely different header names and column sequences.
-- **Smart Data Normalization**: Strips currency symbols (`HK$`, `$`), thousand separators, and extra whitespace, converts accounting parentheses `(1,200.00)` into negative numbers, and performs case-insensitive status matching.
-- **Zero-Config Double-Click Mode**: Automatically picks the two most recently modified files in `sample_data/` when run without command-line arguments.
-- **Comprehensive Exception Reporting**: Flags duplicate IDs, missing records (`Missing in Target` / `Missing in Source`), amount variances (with configurable tolerance), and status mismatches.
-- **Safe File Saving**: Automatically appends a timestamp to the output filename if the default report is currently open in Excel.
+- Supports `.csv` and `.xlsx` input files interchangeably
+- Detects duplicate IDs in either file before matching
+- Identifies missing records (`Missing in Target` / `Missing in Source`)
+- Flags amount mismatches (with configurable tolerance) and status discrepancies
+- Exports a multi-sheet Excel report (`Summary`, `Discrepancies`, `Missing_Records`, `Duplicates`, `Matched_Records`)
 
-## Project Structure
-```text
-excel-data-reconciler/
-├── reconcile.py              # Main reconciliation script
-├── requirements.txt          # Required Python packages (pandas, openpyxl)
-├── sample_data/              # Drop your two input files here for quick runs
-│   └── generate_sample_data.py
-└── sample_output/            # Generated Excel reconciliation reports appear here
+## How to Use
+1. **Install dependencies**: Make sure Python 3.10+ is installed, then open a terminal in this project folder and run:
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. **Add your files**: Place the two Excel (`.xlsx`) or CSV (`.csv`) files you want to compare into the `sample_data` folder. *(If there are more than two files in the folder, the script automatically picks the two most recently modified ones.)*
+3. **Run the checker**: Double-click `reconcile.py` (or run `python reconcile.py` in your terminal). The script will automatically detect matching ID, amount, and status columns, even if the two files use different header names or column orders.
+4. **View the report**: Press Enter to close the window once finished, then open `sample_output/reconciliation_report.xlsx` to check the results.
+5. **Custom paths or headers (Optional)**: If your files are stored elsewhere or use non-standard headers, you can specify them in the terminal:
+   ```bash
+   python reconcile.py --source path/to/file1.xlsx --target path/to/file2.xlsx
+   ```
+
+## Quick Start
+```bash
+pip install -r requirements.txt
+python sample_data/generate_sample_data.py
+python reconcile.py
+```
